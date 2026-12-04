@@ -1,0 +1,10 @@
+# ESP32-S3 16MB flash 分区表
+# 2026-12-04：为 LCD 中文字库腾出 hzk 分区（type 0x50）。
+#   app 从 4MB 缩到 2MB（当前固件 1.4MB，足够），hzk 占 0x210000 起 2MB。
+#   nvs / phy_init / factory 起始偏移不变，storage 起始仍为 0x410000 —— 不丢已存的音量/配网数据。
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x200000,
+hzk,      data, 0x50,    0x210000, 0x200000,
+storage,  data, spiffs,  0x410000, 0xBE0000,

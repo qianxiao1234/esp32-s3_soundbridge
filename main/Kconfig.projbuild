@@ -1,0 +1,10 @@
+menu "MiPlay 妙播接收端"
+
+    config MIPLAY_ENABLE
+        bool "启用 MiPlay 接收端（里程碑1：发现 + 控制通道）"
+        default n
+        help
+            广播 _mi-connect._udp / _lyra-mdns._udp 并监听 TCP 8899。
+            当前仅记录帧头日志，不参与音频链路；默认关闭以免影响 DLNA 验证。
+
+endmenu
