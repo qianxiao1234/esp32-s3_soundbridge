@@ -512,7 +512,7 @@ static void ctrl_task(void *arg)
                 if (sn > 0) send_frame(fd, 0x00, OPEN_ACK, seq, sealed, (uint32_t)sn);
                 s_conn_state = MIPLAY_CONN_CONNECTED;   /* UI 显示绿色：已连上并推流 */
                 s_stream_end_tick = 0;                  /* 重新推流：取消紫色 60s 计时 */
-                if (s_session_cb) s_session_cb(true);   /* 真正开始投音 */
+                if (s_session_cb) s_session_cb(true);   /* 只允许接收，首帧解码后才接管 */
                 char url[96]; size_t ul = plen < sizeof(url) - 1 ? plen : sizeof(url) - 1;
                 memcpy(url, payload, ul); url[ul] = 0;
                 char host[32] = {0}; int port = 0;

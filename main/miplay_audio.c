@@ -4,7 +4,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_aac_dec.h"
-#include "audio_pipe.h"
+#include "source_arbiter.h"
 #include "freertos/FreeRTOS.h"
 
 static const char *TAG = "miplay_audio";
@@ -59,7 +59,6 @@ static bool decoder_open(void)
         return false;
     }
     ESP_LOGI(TAG, "解码器就绪 s_pcm=%p (16KB)", s_pcm);
-    ap_ext_start();
     return true;
 }
 
@@ -69,20 +68,17 @@ static void decode_frame(const uint8_t *p, size_t len)
     esp_audio_dec_out_frame_t out = { .buffer = (uint8_t *)s_pcm, .len = 4096 * sizeof(int32_t) };
     esp_audio_dec_info_t info = {0};
     esp_audio_err_t r = esp_aac_dec_decode(s_dec, &raw, &out, &info);
-    if (r == ESP_AUDIO_ERR_OK) {
+    uint32_t pcm_bytes = out.decoded_size;
+    if (r == ESP_AUDIO_ERR_OK && pcm_bytes && pcm_bytes <= out.len) {
         uint32_t hz = (info.sample_rate > 0) ? (uint32_t)info.sample_rate : 48000;
         int ch = (info.channel > 0) ? info.channel : 2;
         int bits = (info.bits_per_sample == 16 || info.bits_per_sample == 32)
                    ? info.bits_per_sample : 16;
+        if (!arbiter_miplay_pcm((const uint8_t *)s_pcm, pcm_bytes, hz, bits)) return;
         if (hz != s_cur_hz || bits != s_cur_bits || ch != s_cur_ch) {
             s_cur_hz = hz; s_cur_bits = bits; s_cur_ch = ch;
-            ap_ext_set_format(hz, bits);
             ESP_LOGI(TAG, "输出格式跟随输入: %u Hz / %d bit / %d ch", (unsigned)hz, bits, ch);
         }
-    }
-    uint32_t pcm_bytes = out.decoded_size;
-    if (r == ESP_AUDIO_ERR_OK && pcm_bytes) {
-        ap_ext_feed((const uint8_t *)s_pcm, pcm_bytes);
         s_frames++;
         if (s_frames <= 3 || s_frames % 200 == 0) {
             int32_t peak = 0;

@@ -90,6 +90,18 @@ static int tcp_connect(const char *host, uint16_t port)
 
 static int send_all(int fd, const char *s) { return send(fd, s, strlen(s), 0); }
 
+static bool recv_exact(int fd, uint8_t *dst, size_t remaining)
+{
+    while (s_run && remaining) {
+        int n = recv(fd, dst, remaining, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        dst += n;
+        remaining -= (size_t)n;
+    }
+    return s_run && remaining == 0;
+}
+
 static void audio_reader(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -97,17 +109,9 @@ static void audio_reader(void *arg)
     static uint8_t payload[2048];
     uint32_t bytes = 0;
     while (s_run) {
-        int n = recv(fd, hdr, 4, 0);
-        if (n != 4 || hdr[0] != '$') break;
+        if (!recv_exact(fd, hdr, sizeof(hdr)) || hdr[0] != '$') break;
         uint16_t len = (uint16_t)((hdr[2] << 8) | hdr[3]);
-        if (len > sizeof(payload)) break;
-        uint16_t got = 0;
-        while (got < len) {
-            int r = recv(fd, payload + got, len - got, 0);
-            if (r <= 0) { got = 0; break; }
-            got += r;
-        }
-        if (!got) break;
+        if (!len || len > sizeof(payload) || !recv_exact(fd, payload, len)) break;
         s_rtp++;
         bytes += (uint32_t)len;
         if (s_sink && len > 12) s_sink(payload + 12, (size_t)len - 12);

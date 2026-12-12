@@ -1,17 +1,27 @@
 #include "source_arbiter.h"
 #include "esp_log.h"
+#include "esp_err.h"
 #include "miplay.h"
 #include "audio_pipe.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "arbiter";
 
-static bool s_miplay;
-static bool s_usb;
-static bool s_dlna;
+typedef enum { IDLE, CAST, USB, DLNA } owner_t;
+static owner_t s_owner;
+static bool s_open;
+static TickType_t s_last_pcm;
+static SemaphoreHandle_t s_lock;
 static miplay_cfg_t s_cfg;
 static bool s_cfg_ready;
 
-void arbiter_init(void) { }
+void arbiter_init(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_lock ? ESP_OK : ESP_ERR_NO_MEM);
+}
 
 void arbiter_set_cfg(const miplay_cfg_t *cfg)
 {
@@ -22,8 +32,10 @@ void arbiter_set_cfg(const miplay_cfg_t *cfg)
 
 bool arbiter_dlna_visible(void)
 {
-    /* 妙播会话或 USB 接管时，DLNA 不应答（既不可发现也不可连接） */
-    return !s_miplay && !s_usb;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool visible = (s_owner == IDLE || s_owner == DLNA) && !ap_ext_active();
+    xSemaphoreGive(s_lock);
+    return visible;
 }
 
 static void miplay_up(void)
@@ -43,41 +55,96 @@ static void miplay_down(void)
 
 void arbiter_miplay_session(bool active)
 {
-    s_miplay = active;
-    if (active) {
-        /* 妙播接管：停掉 DLNA 播放 */
-        if (s_dlna) { ap_stop(); s_dlna = false; }
-        ESP_LOGI(TAG, "妙播接管，DLNA 下线");
-    } else if (!s_dlna && !s_usb) {
-        /* 妙播播放时借用了 USB 的外部 PCM 管道(ap_ext_start)；session 结束时
-         * 必须释放，否则 s_ext_active 残留 true，LCD 会把空闲状态误判成 USB。
-         * 妙播与真 USB 互斥（arbiter_usb(true) 会先 miplay_down），此处可安全释放。 */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    // OPEN permits frames, but does not reserve the output.
+    s_open = active && (s_owner == IDLE || s_owner == CAST);
+    if (!active && s_owner == CAST) {
         ap_ext_stop();
-        ESP_LOGI(TAG, "妙播结束，释放外部音频管道，DLNA 恢复");
+        s_owner = IDLE;
     }
+    xSemaphoreGive(s_lock);
+}
+
+bool arbiter_miplay_playing(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool playing = s_owner == CAST;
+    xSemaphoreGive(s_lock);
+    return playing;
+}
+
+bool arbiter_miplay_pcm(const uint8_t *pcm, size_t bytes, uint32_t hz, int bits)
+{
+    if (!pcm || !bytes || bytes % (bits > 16 ? 8u : 4u)) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_open || (s_owner != IDLE && s_owner != CAST)) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    bool first = s_owner != CAST;
+    s_owner = CAST;
+    s_last_pcm = xTaskGetTickCount();
+    ap_ext_set_format(hz, bits, false);
+    if (first) ap_ext_start();
+    xSemaphoreGive(s_lock);
+    if (first) ESP_LOGI(TAG, "妙播首帧，暂停 DLNA 发现");
+    // Backpressure must not hold up USB takeover or the discovery task.
+    return ap_ext_feed(pcm, bytes, false);
+}
+
+void arbiter_poll(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_owner == CAST && xTaskGetTickCount() - s_last_pcm >= pdMS_TO_TICKS(5000)) {
+        // Keep OPEN valid: the same stream can resume unless DLNA or USB took over.
+        ap_ext_stop();
+        s_owner = IDLE;
+        ESP_LOGI(TAG, "妙播 5 秒无有效音频，释放输出，保留控制连接");
+    }
+    xSemaphoreGive(s_lock);
 }
 
 void arbiter_usb(bool active)
 {
-    s_usb = active;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (active == (s_owner == USB)) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    bool stop_dlna = s_owner == DLNA;
+    s_open = false;
+    s_owner = active ? USB : IDLE;
+    xSemaphoreGive(s_lock);
     if (active) {
-        if (s_dlna) { ap_stop(); s_dlna = false; }
+        if (stop_dlna) ap_stop();
         miplay_down();
         ESP_LOGI(TAG, "USB 接管（最高优先级），妙播与 DLNA 下线");
-    } else if (!s_miplay) {
+    } else {
         miplay_up();
         ESP_LOGI(TAG, "USB 结束，妙播恢复");
     }
 }
 
-void arbiter_dlna_playing(bool active)
+bool arbiter_dlna_playing(bool active)
 {
-    s_dlna = active;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_owner == USB || s_owner == CAST || (active && ap_ext_active())) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    if (active == (s_owner == DLNA)) {
+        xSemaphoreGive(s_lock);
+        return true;
+    }
+    s_owner = active ? DLNA : IDLE;
+    s_open = false;
+    xSemaphoreGive(s_lock);
     if (active) {
         miplay_down();          /* DLNA 播放中：妙播不可见 */
         ESP_LOGI(TAG, "DLNA 接管，妙播下线");
-    } else if (!s_miplay && !s_usb) {
+    } else {
         miplay_up();
         ESP_LOGI(TAG, "DLNA 结束，妙播恢复");
     }
+    return true;
 }

@@ -18,7 +18,7 @@ void ap_set_uri(const char *uri, const char *metadata);
 void ap_play(void);
 void ap_pause(void);
 void ap_stop(void);
-bool ap_seek(uint32_t seconds);
+bool ap_seek_ms(uint32_t ms);
 
 void ap_set_volume(int vol);
 void ap_set_volume_no_save(int vol);   /* USB 模式：音量由主机保存，不读写 NVS */
@@ -34,8 +34,9 @@ bool ap_media_snapshot(char **uri_out, char **meta_out);
 
 /* 外部 PCM 源（USB 声卡 / 妙播等）注入 ring。流开始时暂停 DLNA，空闲后恢复。 */
 bool ap_ext_start(void);
-void ap_ext_set_format(uint32_t hz, int bits);
+void ap_ext_set_format(uint32_t hz, int bits, bool usb);
 void ap_ext_format(uint32_t *hz, int *bits);   /* 读取当前外部 PCM 源格式（供 UI 显示） */
-size_t ap_ext_feed(const uint8_t *data, size_t len);
+/* Whole PCM blocks only; false on timeout, source change or misalignment. */
+bool ap_ext_feed(const uint8_t *data, size_t len, bool usb);
 void ap_ext_stop(void);
 bool ap_ext_active(void);

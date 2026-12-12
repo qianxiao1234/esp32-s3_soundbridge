@@ -25,7 +25,7 @@
 #include "nvs.h"
 
 #include "minimp3.h"
-#include "dr_flac.h"
+#include "flac_http.h"
 #include "minimp4.h"
 #include "esp_aac_dec.h"
 #include "esp_vorbis_dec.h"
@@ -37,13 +37,15 @@
 static const char *TAG = "audio";
 
 #define MP3_BUF_SZ      (64 * 1024)
-#define HTTP_TIMEOUT_MS 1500
+#define HTTP_CONNECT_MS 4000
+#define HTTP_READ_MS    1500
 
 #define I2S_DMA_DESC    6
 #define I2S_DMA_FRAME   256
 
 #define RING_SIZE       (256 * 1024)   /* ≈0.74 s @44.1k/32bit/stereo */
 #define RING_PREBUFFER  (64 * 1024)    /* 起播前攒 0.18~0.36 s */
+#define USB_PREBUFFER_MS 32u
 #define WRITE_CHUNK     4096
 #define FLAC_CHUNK      1152
 #define DEFAULT_VOLUME  40
@@ -108,6 +110,8 @@ static uint8_t   *s_mp3buf;      /* PSRAM，避免吃内部 RAM */
 static size_t     s_mp3len;
 static drflac    *s_flac;
 static uint32_t   s_flac_pos;
+static uint8_t    s_flac_prefix[12];
+static size_t     s_flac_prefix_len;
 static int16_t    s_frame_pcm[FLAC_CHUNK * 2 > MINIMP3_MAX_SAMPLES_PER_FRAME
                               ? FLAC_CHUNK * 2 : MINIMP3_MAX_SAMPLES_PER_FRAME];
 static int32_t    s_frame_pcm32[FLAC_CHUNK * 2 > MINIMP3_MAX_SAMPLES_PER_FRAME
@@ -124,6 +128,17 @@ static int64_t    s_rx_bytes;
 
 /* PCM 环形缓冲 */
 static uint8_t        *s_ring;
+static TaskHandle_t s_writer;
+static SemaphoreHandle_t s_space_ready;
+static bool s_ext_usb;
+static bool s_ext_format_valid;
+static uint32_t s_ext_epoch;
+static uint32_t s_ext_drops;
+
+static void wake_writer(void)
+{
+    if (s_writer) xTaskNotifyGive(s_writer);
+}
 static volatile uint32_t s_ring_head;
 static volatile uint32_t s_ring_tail;
 static bool            s_prebuffered;
@@ -149,14 +164,16 @@ static inline void request_cfg_ex(uint32_t hz, int bits, bool force)
         return;
     }
     uint32_t cfg = (hz << 8) | (uint32_t)bits;
-    if (cfg != s_last_cfg || force) {
-        if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    bool changed = cfg != s_last_cfg || force;
+    if (changed) {
         s_req_cfg = cfg;
         s_cfg_pending = true;
         s_last_cfg = cfg;
-        s_cfg_force = force;
-        if (s_ring_lock) xSemaphoreGive(s_ring_lock);
+        s_cfg_force |= force;
     }
+    xSemaphoreGive(s_ring_lock);
+    if (changed) wake_writer();
 }
 
 static inline void request_cfg(uint32_t hz, int bits)
@@ -182,13 +199,15 @@ static uint32_t ring_free(void)
     return free_bytes;
 }
 
-static size_t ring_write(const uint8_t *src, size_t n)
+static size_t ring_write(const uint8_t *src, size_t n, bool external, uint32_t epoch)
 {
     if (!s_ring) return 0;
     if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
     uint32_t free_bytes = RING_SIZE - (s_ring_head - s_ring_tail);
-    if (n > free_bytes) {
-        n = free_bytes;
+    if (n > free_bytes || s_cfg_pending || external != s_ext_active ||
+        (external && (epoch != s_ext_epoch || s_ext_drain || !s_last_cfg))) {
+        xSemaphoreGive(s_ring_lock);
+        return 0;
     }
     n &= ~(size_t)3;
     uint32_t idx = s_ring_head & (RING_SIZE - 1);
@@ -198,6 +217,7 @@ static size_t ring_write(const uint8_t *src, size_t n)
     if (n > first) memcpy(s_ring, src + first, n - first);
     s_ring_head += (uint32_t)n;
     if (s_ring_lock) xSemaphoreGive(s_ring_lock);
+    wake_writer();
     return n;
 }
 
@@ -214,6 +234,7 @@ static size_t ring_read(uint8_t *dst, size_t n)
     if (n > first) memcpy(dst + first, s_ring, n - first);
     s_ring_tail += (uint32_t)n;
     if (s_ring_lock) xSemaphoreGive(s_ring_lock);
+    xSemaphoreGive(s_space_ready);
     return n;
 }
 
@@ -239,6 +260,7 @@ static void ring_set_prebuffered(bool ready)
     if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
     s_prebuffered = ready;
     if (s_ring_lock) xSemaphoreGive(s_ring_lock);
+    if (ready) wake_writer();
 }
 
 static bool config_pending(void)
@@ -255,6 +277,7 @@ static bool config_pending(void)
 static void set_state_quiet(ap_state_t st)
 {
     s_state = st;
+    wake_writer();
     if (st != AP_PLAYING) {
         ring_set_prebuffered(false);
     }
@@ -266,6 +289,7 @@ static void set_state(ap_state_t st)
         return;
     }
     s_state = st;
+    wake_writer();
     if (st == AP_STOPPED && !s_ext_active) {
         arbiter_dlna_playing(false);   /* 只有真正停止才释放；TRANSITIONING/PAUSED 不算 */
     }
@@ -369,46 +393,52 @@ static void writer_task(void *arg)
     uint32_t stat_tick = xTaskGetTickCount();
     uint32_t stat_bytes = 0;
     uint32_t stat_under = 0;
+    TickType_t empty_since = 0;
+    bool empty = false;
 
     for (;;) {
         if (s_state != AP_PLAYING && !s_draining) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            empty = false;
+            starving = false;
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
         uint32_t cfg = 0;
         if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
         cfg = s_req_cfg;
         s_req_cfg = 0;
+        bool force = s_cfg_force;
+        s_cfg_force = false;
         if (s_ring_lock) xSemaphoreGive(s_ring_lock);
         if (cfg) {
-            if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
-            s_cfg_pending = true;
-            bool force = s_cfg_force;
-            s_cfg_force = false;
-            if (s_ring_lock) xSemaphoreGive(s_ring_lock);
+            empty = false;
             /* 若期间来了更新请求，以最新配置为准，避免丢掉末次配置。 */
             for (;;) {
                 uint32_t nhz = cfg >> 8;
                 int nb = (int)(cfg & 0xFF);
-                if (force || nhz != s_hz || nb != s_bits) {
+                if (force || !s_tx || nhz != s_hz || nb != s_bits) {
                     ESP_LOGI(TAG, "I2S 重配(force=%d): %u Hz / %d bit",
                              (int)force, (unsigned)nhz, nb);
                     ring_reset();
                     esp_err_t cfg_err = i2s_reinit(nhz, nb);
                     if (cfg_err != ESP_OK) {
                         ESP_LOGE(TAG, "I2S 重配失败，等待后续配置请求");
-                        s_last_cfg = 0;
+                        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+                        if (!s_req_cfg) s_last_cfg = 0;
+                        xSemaphoreGive(s_ring_lock);
                     }
                 }
-                force = false;
                 if (s_ring_lock) xSemaphoreTake(s_ring_lock, portMAX_DELAY);
                 uint32_t next_cfg = s_req_cfg;
                 s_req_cfg = 0;
+                force = s_cfg_force;
+                s_cfg_force = false;
                 if (!next_cfg) s_cfg_pending = false;
                 if (s_ring_lock) xSemaphoreGive(s_ring_lock);
                 if (!next_cfg) break;
                 cfg = next_cfg;
             }
+            xSemaphoreGive(s_space_ready);
         }
         if (!s_tx) {
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -429,17 +459,18 @@ static void writer_task(void *arg)
             stat_under = 0;
         }
 
-        static uint32_t idle_ms = 0;
         uint32_t used = ring_used();
-        if (s_state == AP_PLAYING && !s_ext_active && used == 0) {
-            idle_ms += 100;
-            if (idle_ms > 5000) {
+        if (s_state == AP_PLAYING && !s_ext_active && !s_draining && used == 0) {
+            if (!empty) {
+                empty = true;
+                empty_since = now;
+            } else if ((TickType_t)(now - empty_since) >= pdMS_TO_TICKS(5000)) {
                 ESP_LOGW(TAG, "5 秒无数据，判定 DLNA 源已断开，停止播放");
-                idle_ms = 0;
+                empty = false;
                 (void)post(CMD_STOP, 0, NULL, NULL);
             }
         } else {
-            idle_ms = 0;
+            empty = false;
         }
         if (s_ext_drain && used == 0) {
             s_ext_drain = false;
@@ -457,8 +488,15 @@ static void writer_task(void *arg)
             continue;
         }
         if (!ring_prebuffered()) {
-            if (used < RING_PREBUFFER) {
-                vTaskDelay(pdMS_TO_TICKS(5));
+            uint32_t threshold = RING_PREBUFFER;
+            xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+            bool usb = s_ext_active && s_ext_usb;
+            xSemaphoreGive(s_ring_lock);
+            if (usb) {
+                threshold = (s_hz * USB_PREBUFFER_MS / 1000u) * (s_bits > 16 ? 8u : 4u);
+            }
+            if (used < threshold) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
                 continue;
             }
             ring_set_prebuffered(true);
@@ -466,17 +504,13 @@ static void writer_task(void *arg)
 
         size_t n = (used > WRITE_CHUNK) ? WRITE_CHUNK : used;
         n &= ~(size_t)3;
-        if (n == 0) {
-            vTaskDelay(pdMS_TO_TICKS(2));
-            continue;
-        }
-        if (n < WRITE_CHUNK / 2 && !s_draining) {
+        if (!n || (n < WRITE_CHUNK / 2 && !s_draining)) {
             if (!starving) {
                 starving = true;
                 stat_under++;
                 ESP_LOGW(TAG, "underrun, ring=%u", (unsigned)used);
             }
-            vTaskDelay(pdMS_TO_TICKS(2));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
         starving = false;
@@ -509,13 +543,15 @@ static void close_client(void)
 /* 打开（或带 Range 重开）连接。<0 表示失败；>=0 为 Content-Length（未知时为 0）。
  * 注意：header 只在这里 fetch 一次，调用方不要再 fetch（重复 fetch 会让
  * esp_http_client 把 body 反复 realloc 缓存，最终耗光堆）。 */
-static int64_t reopen_at(uint32_t offset)
+static int64_t open_http_once(uint32_t offset, bool *retry)
 {
     close_client();
+    *retry = false;
+    TickType_t start = xTaskGetTickCount();
 
     esp_http_client_config_t cfg = {
         .url                   = s_url,
-        .timeout_ms            = HTTP_TIMEOUT_MS,
+        .timeout_ms            = HTTP_CONNECT_MS,
         .buffer_size           = 4096,
         .buffer_size_tx        = 1024,
         .disable_auto_redirect = false,
@@ -533,13 +569,24 @@ static int64_t reopen_at(uint32_t offset)
     esp_http_client_set_header(s_client, "User-Agent", "ESP32-DMR/1.0 UPnP/1.0 DLNADOC/1.50");
     esp_http_client_set_header(s_client, "Connection", "close");
 
-    if (esp_http_client_open(s_client, 0) != ESP_OK) {
-        ESP_LOGE(TAG, "open@%u 连接失败", (unsigned)offset);
+    esp_err_t err = esp_http_client_open(s_client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "open@%u connect failed: %s errno=%d elapsed=%ums", (unsigned)offset,
+                 esp_err_to_name(err), esp_http_client_get_errno(s_client),
+                 (unsigned)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
+        *retry = err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_TIMEOUT;
         close_client();
         return -1;
     }
     int64_t len = esp_http_client_fetch_headers(s_client);
     int status = esp_http_client_get_status_code(s_client);
+    if (len < 0) {
+        ESP_LOGW(TAG, "open@%u headers failed: %lld status=%d elapsed=%ums", (unsigned)offset,
+                 (long long)len, status, (unsigned)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
+        *retry = status == 0;
+        close_client();
+        return -1;
+    }
     if ((offset == 0 && status != 200 && status != 206) ||
         (offset > 0 && status != 206)) {
         ESP_LOGE(TAG, "open@%u HTTP %d（Range 请求必须返回 206）",
@@ -547,14 +594,32 @@ static int64_t reopen_at(uint32_t offset)
         close_client();
         return -1;
     }
-    if (len < 0) {
-        len = 0;                   /* chunked / 未知长度 */
-    }
+    esp_http_client_set_timeout_ms(s_client, HTTP_READ_MS);
     if (offset) {
         ESP_LOGI(TAG, "reopen Range bytes=%u- status=%d len=%lld",
                  (unsigned)offset, status, (long long)len);
     }
     return len;
+}
+
+static int64_t reopen_at(uint32_t offset)
+{
+    bool retry;
+    return open_http_once(offset, &retry);
+}
+
+/* 仅解码任务访问 HTTP 句柄。新请求成功前保留旧连接和已解码数据。 */
+static bool seek_http(uint32_t offset)
+{
+    esp_http_client_handle_t old = s_client;
+    s_client = NULL;
+    if (reopen_at(offset) < 0) {
+        s_client = old;
+        return false;
+    }
+    if (old) esp_http_client_cleanup(old);
+    s_zero_reads = 0;
+    return true;
 }
 
 static void media_release(void);
@@ -573,6 +638,7 @@ static void close_stream(void)
     s_stream_open = false;
     s_mp3len = 0;
     s_flac_pos = 0;
+    s_flac_prefix_len = 0;
 }
 
 /* ---------------- FLAC 回调 ---------------- */
@@ -584,6 +650,11 @@ static size_t flac_read_cb(void *ud, void *buf, size_t bytes)
     }
     char *out = (char *)buf;
     size_t done = 0;
+    if (s_flac_pos < s_flac_prefix_len) {
+        done = s_flac_prefix_len - s_flac_pos;
+        if (done > bytes) done = bytes;
+        memcpy(out, s_flac_prefix + s_flac_pos, done);
+    }
     int zeros = 0;
     while (done < bytes) {
         int n = esp_http_client_read(s_client, out + done, (int)(bytes - done));
@@ -615,16 +686,19 @@ static drflac_bool32 flac_tell_cb(void *ud, drflac_int64 *pCursor)
 
 static drflac_bool32 flac_seek_cb(void *ud, int offset, drflac_seek_origin origin)
 {
+    /* A streaming reader cannot seek past the last byte for a size probe. */
+    if (origin == DRFLAC_SEEK_END) return 0;
     int64_t target = (origin == DRFLAC_SEEK_SET)
                      ? offset : (int64_t)s_flac_pos + offset;
-    if (target < 0) {
+    if (target < 0 || target > UINT32_MAX || (s_total_bytes > 0 && target >= s_total_bytes)) {
         return 0;
     }
     if ((uint32_t)target == s_flac_pos) {
         return 1;
     }
 
-    if (target > (int64_t)s_flac_pos && (target - (int64_t)s_flac_pos) <= 262144) {
+    if (target > (int64_t)s_flac_pos && s_flac_pos >= s_flac_prefix_len &&
+        (target - (int64_t)s_flac_pos) <= 32768) {
         int64_t left = target - (int64_t)s_flac_pos;
         char tmp[512];
         while (left > 0) {
@@ -639,9 +713,10 @@ static drflac_bool32 flac_seek_cb(void *ud, int offset, drflac_seek_origin origi
         return 1;
     }
 
-    if (reopen_at((uint32_t)target) < 0) {
+    if (!seek_http((uint32_t)target)) {
         return 0;
     }
+    s_flac_prefix_len = 0;
     s_flac_pos = (uint32_t)target;
     return 1;
 }
@@ -1559,7 +1634,13 @@ static bool open_stream(void)
         return false;
     }
 
-    int64_t len = reopen_at(0);
+    bool retry;
+    int64_t len = open_http_once(0, &retry);
+    // Only retry the initial connection, never a decoder seek or a rejected URL.
+    if (retry && !s_ext_active && uxQueueMessagesWaiting(s_q) == 0) {
+        ESP_LOGW(TAG, "retrying initial HTTP connection once");
+        len = reopen_at(0);
+    }
     if (len < 0) {
         return false;
     }
@@ -1616,11 +1697,9 @@ static bool open_stream(void)
             return false;
         }
     } else if (!memcmp(magic, "fLaC", 4)) {
-        /* 探测吃掉了 4 字节，dr_flac 必须从 0 开始读，重开一次 */
-        if (reopen_at(0) < 0) {
-            close_stream();
-            return false;
-        }
+        /* 将格式探测读走的字节交还给解码器，复用原连接。 */
+        memcpy(s_flac_prefix, magic, got);
+        s_flac_prefix_len = got;
         s_flac_pos = 0;
         s_flac = drflac_open(flac_read_cb, flac_seek_cb, flac_tell_cb, NULL, NULL);
         if (!s_flac) {
@@ -1722,7 +1801,7 @@ static void push_pcm(void *pcm, int samples_per_ch, int nch, int rate, int bits)
         ESP_LOGW(TAG, "PCM ring backpressure timeout; dropping whole frame");
         return;
     }
-    size_t written = ring_write((const uint8_t *)pcm, bytes);
+    size_t written = ring_write((const uint8_t *)pcm, bytes, false, 0);
     if (written != bytes) {
         ESP_LOGW(TAG, "PCM ring partial write %u/%u", (unsigned)written, (unsigned)bytes);
         return;
@@ -1781,8 +1860,9 @@ static bool pump_mp3(void)
         ESP_LOGW(TAG, "mp3 缓冲满，丢弃整块");
         s_mp3len = 0;
     }
+    size_t want = MP3_BUF_SZ - s_mp3len;
     int n = esp_http_client_read(s_client, (char *)s_mp3buf + s_mp3len,
-                                 MP3_BUF_SZ - s_mp3len);
+                                 want > 4096 ? 4096 : (int)want);
     if (n < 0) {
         ESP_LOGW(TAG, "read error %d", n);
         return false;
@@ -1913,7 +1993,7 @@ static void handle_seek(uint32_t target_ms)
 
     if (s_mode == DEC_FLAC && s_flac) {
         uint64_t frame = (uint64_t)target_ms * s_flac->sampleRate / 1000;
-        if (drflac_seek_to_pcm_frame(s_flac, frame)) {
+        if (flac_http_seek(s_flac, frame, s_total_bytes > 0 ? (uint64_t)s_total_bytes : 0)) {
             s_frames  = (uint32_t)frame;
             s_base_ms = 0;
             s_pos_ms  = target_ms;
@@ -1950,14 +2030,12 @@ static void handle_seek(uint32_t target_ms)
 
     if (s_mode == DEC_WAV && s_wav_rate && s_wav_total) {
         int fb = s_wav_ch * (s_wav_bits / 8);
-        uint64_t boff = s_wav_data_off +
-                        (uint64_t)target_ms * (uint64_t)s_wav_rate * (uint64_t)fb / 1000;
-        boff -= boff % (uint64_t)fb;
+        uint64_t boff = s_wav_data_off + ((uint64_t)target_ms * s_wav_rate / 1000) * fb;
         uint64_t end = s_wav_data_off + s_wav_total;
         if (boff >= end) {
             boff = end - (uint64_t)fb;
         }
-        if (reopen_at((uint32_t)boff) < 0) {
+        if (boff > UINT32_MAX || !seek_http((uint32_t)boff)) {
             ESP_LOGW(TAG, "WAV seek 失败");
             return;
         }
@@ -1971,42 +2049,25 @@ static void handle_seek(uint32_t target_ms)
         return;
     }
 
-    if (!s_stream_open) {
+    if (!s_stream_open || s_mode != DEC_MP3) return;
+    if (target_ms && !s_bitrate_kbps) {
+        ESP_LOGW(TAG, "MP3 seek before bitrate is known");
         return;
     }
-    bool was_playing = (s_state == AP_PLAYING);
-    bool was_paused  = (s_state == AP_PAUSED);
-    int  bitrate = s_bitrate_kbps;
-
-    set_state(AP_TRANSITIONING);
-    close_stream();
+    uint64_t off = (uint64_t)target_ms * s_bitrate_kbps / 8;
+    if (off > UINT32_MAX || (s_total_bytes > 0 && off >= (uint64_t)s_total_bytes) ||
+        !seek_http((uint32_t)off)) {
+        ESP_LOGW(TAG, "MP3 seek failed, keeping current stream");
+        return;
+    }
     ring_reset();
-
-    if (!open_stream()) {
-        set_state(AP_STOPPED);
-        return;
-    }
-
-    if (s_mode == DEC_MP3 && bitrate > 0) {
-        uint32_t off = (uint32_t)((uint64_t)target_ms * (uint32_t)bitrate / 8);
-        if (off > 0 && reopen_at(off) >= 0) {
-            mp3dec_init(&s_dec);
-            s_mp3len  = 0;
-            s_frames  = 0;
-            s_base_ms = target_ms;
-            s_pos_ms  = target_ms;
-            ESP_LOGI(TAG, "MP3 seek -> %lums (off %u)", (unsigned long)target_ms, (unsigned)off);
-        }
-    } else if (s_mode == DEC_FLAC && s_flac) {
-        uint64_t frame = (uint64_t)target_ms * s_flac->sampleRate / 1000;
-        if (drflac_seek_to_pcm_frame(s_flac, frame)) {
-            s_frames  = (uint32_t)frame;
-            s_base_ms = 0;
-            s_pos_ms  = target_ms;
-        }
-    }
-
-    set_state(was_playing ? AP_PLAYING : (was_paused ? AP_PAUSED : AP_STOPPED));
+    mp3dec_init(&s_dec);
+    s_mp3len = 0;
+    s_frames = 0;
+    s_base_ms = target_ms;
+    s_pos_ms = target_ms;
+    s_rx_bytes = 0;
+    ESP_LOGI(TAG, "MP3 seek -> %lums (off %u)", (unsigned long)target_ms, (unsigned)off);
 }
 
 static void handle_cmd(cmd_t *c)
@@ -2057,7 +2118,7 @@ static void handle_cmd(cmd_t *c)
         s_pos_ms       = 0;
         s_frames       = 0;
         set_state_quiet(AP_TRANSITIONING);
-        ESP_LOGI(TAG, "SET_URI %s", c->uri ? c->uri : "");
+        ESP_LOGI(TAG, "SET_URI length=%u", (unsigned)strlen(s_uri));
         break;
     }
     case CMD_PLAY:
@@ -2089,7 +2150,13 @@ static void handle_cmd(cmd_t *c)
         break;
     case CMD_SEEK:
         if (s_state != AP_STOPPED && s_uri[0]) {
+            cmd_t next;
+            while (xQueuePeek(s_q, &next, 0) == pdTRUE && next.type == CMD_SEEK) {
+                xQueueReceive(s_q, &next, 0);
+                c->arg = next.arg;
+            }
             handle_seek(c->arg);
+            if (s_on_change) s_on_change();
         }
         break;
     case CMD_EXT_START:
@@ -2117,8 +2184,14 @@ static void audio_task(void *arg)
                 close_stream();
                 s_draining = true;
                 ring_set_prebuffered(true);
-                for (int i = 0; i < 500 && ring_used() > 0; i++) {
-                    if (uxQueueMessagesWaiting(s_q) > 0) break;
+                /* 解码已结束，仍按 I2S 双声道实际消耗更新尾音进度。 */
+                for (int i = 0; i < 500; i++) {
+                    uint32_t pending = ring_used();
+                    if (!pending || s_ext_active || uxQueueMessagesWaiting(s_q) > 0) break;
+                    uint32_t backlog = pending / (s_bits > 16 ? 8u : 4u);
+                    if (s_hz && s_frames >= backlog) {
+                        s_pos_ms = s_base_ms + (uint32_t)((uint64_t)(s_frames - backlog) * 1000 / s_hz);
+                    }
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
                 s_draining = false;
@@ -2200,8 +2273,9 @@ void ap_init(void (*on_change)(void))
     s_on_change = on_change;
     s_lock = xSemaphoreCreateMutex();
     s_ring_lock = xSemaphoreCreateMutex();
+    s_space_ready = xSemaphoreCreateBinary();
     s_q = xQueueCreate(16, sizeof(cmd_t));
-    if (!s_lock || !s_ring_lock || !s_q) {
+    if (!s_lock || !s_ring_lock || !s_q || !s_space_ready) {
         ESP_LOGE(TAG, "同步对象创建失败");
         return;
     }
@@ -2223,7 +2297,7 @@ void ap_init(void (*on_change)(void))
 
     i2s_reinit(44100, 16);
     BaseType_t r1 = xTaskCreatePinnedToCore(audio_task, "audio", 32768, NULL, 10, NULL, 1);
-    BaseType_t r2 = xTaskCreatePinnedToCore(writer_task, "i2s_out", 4096, NULL, 12, NULL, 1);
+    BaseType_t r2 = xTaskCreatePinnedToCore(writer_task, "i2s_out", 4096, NULL, 12, &s_writer, 1);
     BaseType_t r3 = xTaskCreate(volume_save_task, "vol_save", 2560, NULL, 3, &s_vol_save_task);
     if (r1 != pdPASS || r2 != pdPASS || r3 != pdPASS) {
         ESP_LOGE(TAG, "任务创建失败 audio=%d i2s=%d vol=%d（内存不足）",
@@ -2289,19 +2363,28 @@ void ap_pause(void)
 }
 void ap_stop(void)  { (void)post(CMD_STOP, 0, NULL, NULL); }
 
-void ap_ext_set_format(uint32_t hz, int bits)
+void ap_ext_set_format(uint32_t hz, int bits, bool usb)
 {
-    if (hz == 0) hz = 48000;
-    if (bits == 16 || bits == 24 || bits == 32) {
-        s_ext_bits = bits;
-    } else {
-        s_ext_bits = 16;
+    if (!s_ring_lock) return;
+    if (!hz) hz = 48000;
+    if (bits != 16 && bits != 24 && bits != 32) bits = 16;
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    // USB claims the pipeline on SET_INTERFACE, even before its first PCM packet.
+    if (!usb && s_ext_format_valid && (s_ext_usb || (s_ext_hz == hz && s_ext_bits == bits))) {
+        xSemaphoreGive(s_ring_lock);
+        return;
     }
+    ++s_ext_epoch;
+    s_ext_usb = usb;
+    s_ext_format_valid = true;
+    s_ext_bits = bits;
     s_ext_hz = hz;
+    xSemaphoreGive(s_ring_lock);
     if (s_ext_active) {
         ring_reset();
-        request_cfg(s_ext_hz, s_ext_bits);
+        request_cfg(hz, bits);
     }
+    xSemaphoreGive(s_space_ready);
 }
 
 void ap_ext_format(uint32_t *hz, int *bits)
@@ -2342,19 +2425,34 @@ bool ap_ext_start(void)
     return true;
 }
 
-size_t ap_ext_feed(const uint8_t *data, size_t len)
+bool ap_ext_feed(const uint8_t *data, size_t len, bool usb)
 {
-    if (!data || !len) {
-        return 0;
+    if (!data || !len || len > RING_SIZE || !s_ring || !s_writer) return false;
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    uint32_t epoch = s_ext_epoch;
+    bool valid = s_ext_format_valid && usb == s_ext_usb && len % (s_ext_bits > 16 ? 8u : 4u) == 0;
+    xSemaphoreGive(s_ring_lock);
+    if (!valid || (usb ? !ap_ext_start() : !s_ext_active)) return false;
+
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(usb ? 10 : 400);
+    for (;;) {
+        if (ring_write(data, len, true, epoch) == len) return true;
+        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+        bool cancelled = epoch != s_ext_epoch || s_ext_drain || !s_ext_active;
+        xSemaphoreGive(s_ring_lock);
+        if (cancelled) return false;
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= timeout) break;
+        xSemaphoreTake(s_space_ready, timeout - elapsed);
     }
-    if (!ap_ext_start()) {
-        return 0;
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    uint32_t drops = ++s_ext_drops;
+    xSemaphoreGive(s_ring_lock);
+    if (drops == 1 || drops % 100 == 0) {
+        ESP_LOGW(TAG, "%s PCM write timeout, dropped blocks=%u", usb ? "USB" : "MiPlay", (unsigned)drops);
     }
-    /* 等待 writer 完成 I2S 重配，避免旧格式数据写入 ring。 */
-    for (int i = 0; i < 50 && config_pending(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(2));
-    }
-    return ring_write(data, len & ~(size_t)3u);
+    return false;
 }
 
 bool ap_ext_active(void)
@@ -2364,6 +2462,12 @@ bool ap_ext_active(void)
 
 void ap_ext_stop(void)
 {
+    if (!s_ring_lock || !s_space_ready) return;
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    ++s_ext_epoch;
+    s_ext_format_valid = false;
+    xSemaphoreGive(s_ring_lock);
+    xSemaphoreGive(s_space_ready);
     if (!s_ext_active) {
         return;
     }
@@ -2373,16 +2477,16 @@ void ap_ext_stop(void)
     ESP_LOGI(TAG, "外部音频停止，排空剩余数据");
 }
 
-bool ap_seek(uint32_t seconds)
+bool ap_seek_ms(uint32_t ms)
 {
     if (s_ext_active || !s_lock) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool has_uri = s_uri[0] != '\0';
     xSemaphoreGive(s_lock);
-    if (!has_uri || seconds > UINT32_MAX / 1000u) {
+    if (!has_uri) {
         return false;
     }
-    return post(CMD_SEEK, seconds * 1000u, NULL, NULL);
+    return post(CMD_SEEK, ms, NULL, NULL);
 }
 
 static void set_volume_impl(int vol, bool save)

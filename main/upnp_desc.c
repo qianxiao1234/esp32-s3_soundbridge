@@ -75,6 +75,7 @@ static const char AVT_SCPD[] =
     "</argumentList></action>"
     "</actionList>"
     "<serviceStateTable>"
+    "<stateVariable sendEvents=\"yes\"><name>LastChange</name><dataType>string</dataType></stateVariable>"
     "<stateVariable sendEvents=\"no\"><name>TransportState</name><dataType>string</dataType></stateVariable>"
     "<stateVariable sendEvents=\"no\"><name>TransportStatus</name><dataType>string</dataType></stateVariable>"
     "<stateVariable sendEvents=\"no\"><name>TransportSpeed</name><dataType>string</dataType></stateVariable>"

@@ -11,6 +11,7 @@
 #include "st7735.h"
 #include "audio_pipe.h"
 #include "usb_audio.h"
+#include "source_arbiter.h"
 #include "miplay.h"
 
 static const char *TAG = "lcd_ui";
@@ -140,11 +141,9 @@ static src_t current_source(void)
      * DLNA/妙播在 USB 连接期间已被 arbiter_usb(true) 暂停/停止。 */
     if (usb_audio_connected()) return SRC_USB;
 #if CONFIG_MIPLAY_ENABLE
-    miplay_conn_state_t cs = miplay_conn_state();
-    if (cs == MIPLAY_CONN_CONNECTING || cs == MIPLAY_CONN_CONNECTED ||
-        cs == MIPLAY_CONN_STREAM_ENDED) return SRC_CAST;
+    if (arbiter_miplay_playing()) return SRC_CAST;
 #endif
-    if (ap_ext_active()) return SRC_USB;
+    if (ap_ext_active()) return (src_t)-1;
     /* 仅 DLNA 真的在播放/暂停时才高亮 DLNA；都空闲时返回 -1 不高亮任何标签 */
     if (ap_state() == AP_PLAYING || ap_state() == AP_PAUSED) return SRC_DLNA;
     return (src_t)-1;

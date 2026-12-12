@@ -145,27 +145,39 @@ static const char *transport_actions(void)
 static void format_time(uint32_t ms, char *out, size_t len)
 {
     uint32_t secs = ms / 1000;
-    snprintf(out, len, "%u:%02u:%02u", (unsigned)(secs / 3600),
+    snprintf(out, len, "%02u:%02u:%02u", (unsigned)(secs / 3600),
              (unsigned)((secs % 3600) / 60), (unsigned)(secs % 60));
 }
 
-static uint32_t parse_time(const char *t)
+static bool parse_time_ms(const char *t, uint32_t *result)
 {
-    if (!t || !*t || *t == '-') return 0;
-    unsigned h = 0, m = 0, s = 0;
-    char tail = 0;
-    uint64_t total;
-    if (sscanf(t, "%u:%u:%u%c", &h, &m, &s, &tail) == 3) {
-        total = (uint64_t)h * 3600u + (uint64_t)m * 60u + s;
-    } else if (sscanf(t, "%u:%u%c", &m, &s, &tail) == 2) {
-        total = (uint64_t)m * 60u + s;
-    } else {
-        char *end = NULL;
-        unsigned long v = strtoul(t, &end, 10);
-        if (end == t || *end || v > UINT32_MAX) return 0;
-        return (uint32_t)v;
+    if (!t) return false;
+    while (isspace((unsigned char)*t)) t++;
+    uint64_t seconds = 0;
+    for (int field = 0; ; field++) {
+        if (field > 2 || !isdigit((unsigned char)*t)) return false;
+        char *end;
+        unsigned long part = strtoul(t, &end, 10);
+        if (part > UINT32_MAX / 1000u || (field && part >= 60)) return false;
+        seconds = seconds * 60 + part;
+        t = end;
+        if (*t != ':') break;
+        t++;
     }
-    return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+    uint64_t ms = seconds * 1000;
+    if (*t == '.') {
+        t++;
+        if (!isdigit((unsigned char)*t)) return false;
+        unsigned scale = 100;
+        while (isdigit((unsigned char)*t)) {
+            ms += (*t++ - '0') * scale;
+            scale /= 10;
+        }
+    }
+    while (isspace((unsigned char)*t)) t++;
+    if (*t || ms > UINT32_MAX) return false;
+    *result = (uint32_t)ms;
+    return true;
 }
 
 /* 在 SOAP XML 中按本地名读取元素，兼容 <u:Tag> 这类命名空间前缀。
@@ -261,12 +273,22 @@ typedef struct {
     char     path[128];
     char     sid[80];
     uint32_t seq;
+    TickType_t renewed;
 } sub_t;
 
 static sub_t s_av, s_rc, s_cm;
 static volatile bool s_av_dirty, s_rc_dirty;
 static TaskHandle_t s_event_task;
 static SemaphoreHandle_t s_sub_lock;
+
+/* 在订阅锁内检查，避免持续向过期地址推送。 */
+static bool sub_active(sub_t *s)
+{
+    if (s->active && xTaskGetTickCount() - s->renewed >= pdMS_TO_TICKS(1800000)) {
+        s->active = false;
+    }
+    return s->active;
+}
 
 static void subscribe_parse(sub_t *s, const char *callback, const char *sid)
 {
@@ -313,6 +335,7 @@ static void subscribe_parse(sub_t *s, const char *callback, const char *sid)
                  (unsigned long)(xTaskGetTickCount() & 0xffff));
     }
     s->seq    = 0;
+    s->renewed = xTaskGetTickCount();
     s->active = true;
     ESP_LOGI(TAG, "订阅 %s", s->sid);
 }
@@ -322,10 +345,13 @@ static void http_notify(sub_t *s, const char *body)
     sub_t snap;
     if (!s_sub_lock) return;
     xSemaphoreTake(s_sub_lock, portMAX_DELAY);
+    if (!sub_active(s)) {
+        xSemaphoreGive(s_sub_lock);
+        return;
+    }
     snap = *s;
-    if (s->active) s->seq++;
+    s->seq++;
     xSemaphoreGive(s_sub_lock);
-    if (!snap.active) return;
     /* 使用一致快照，避免订阅/退订与事件发送并发修改字段。 */
     s = &snap;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -384,7 +410,7 @@ static void http_notify(sub_t *s, const char *body)
         "CONTENT-LENGTH: %u\r\n"
         "CONNECTION: close\r\n\r\n",
         s->path, inet_ntoa(dst.sin_addr), (unsigned)s->port,
-        s->sid, (unsigned long)s->seq++, (unsigned)strlen(body));
+        s->sid, (unsigned long)s->seq, (unsigned)strlen(body));
     sb_puts(&req, body);
 
     size_t sent = 0;
@@ -402,33 +428,41 @@ static void http_notify(sub_t *s, const char *body)
     sb_free(&req);
 }
 
-static void send_av_event(void)
+static void send_av_event(bool full, uint32_t pos_ms)
 {
     /* events 任务栈只有几 KB，metadata 必须放堆上 */
     char *uri = NULL, *metadata = NULL;
-    if (!ap_media_snapshot(&uri, &metadata)) {
+    if (full && !ap_media_snapshot(&uri, &metadata)) {
         ESP_LOGW(TAG, "事件快照内存不足，跳过本次推送");
         return;
     }
     sb_t state = { 0 };
     sb_puts(&state,
         "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\"><InstanceID val=\"0\">");
-    sb_printf(&state, "<TransportState val=\"%s\"/>", transport_state_str());
-    sb_puts(&state, "<TransportStatus val=\"OK\"/>");
-    sb_puts(&state, "<CurrentTrack val=\"1\"/>");
-    sb_puts(&state, "<CurrentTrackURI val=\"");
-    sb_escape(&state, uri);
-    sb_puts(&state, "\"/>");
-    sb_puts(&state, "<CurrentTrackMetaData val=\"");
-    sb_escape(&state, metadata);
-    sb_puts(&state, "\"/>");
-    sb_puts(&state, "<AVTransportURI val=\"");
-    sb_escape(&state, uri);
-    sb_puts(&state, "\"/>");
-    sb_puts(&state, "<AVTransportURIMetaData val=\"");
-    sb_escape(&state, metadata);
-    sb_puts(&state, "\"/>");
-    sb_printf(&state, "<CurrentTransportActions val=\"%s\"/>", transport_actions());
+    if (full) {
+        sb_printf(&state, "<TransportState val=\"%s\"/>", transport_state_str());
+        sb_puts(&state, "<TransportStatus val=\"OK\"/>");
+        sb_puts(&state, "<CurrentTrack val=\"1\"/>");
+        sb_puts(&state, "<CurrentTrackURI val=\"");
+        sb_escape(&state, uri);
+        sb_puts(&state, "\"/>");
+        sb_puts(&state, "<CurrentTrackMetaData val=\"");
+        sb_escape(&state, metadata);
+        sb_puts(&state, "\"/>");
+        sb_puts(&state, "<AVTransportURI val=\"");
+        sb_escape(&state, uri);
+        sb_puts(&state, "\"/>");
+        sb_puts(&state, "<AVTransportURIMetaData val=\"");
+        sb_escape(&state, metadata);
+        sb_puts(&state, "\"/>");
+        sb_printf(&state, "<CurrentTransportActions val=\"%s\"/>", transport_actions());
+    }
+    char pos[16], duration[16];
+    format_time(pos_ms, pos, sizeof(pos));
+    format_time(ap_dur_ms(), duration, sizeof(duration));
+    sb_printf(&state, "<RelativeTimePosition val=\"%s\"/>"
+                      "<AbsoluteTimePosition val=\"%s\"/>"
+                      "<CurrentTrackDuration val=\"%s\"/>", pos, pos, duration);
     sb_puts(&state, "</InstanceID></Event>");
 
     sb_t body = { 0 };
@@ -438,7 +472,7 @@ static void send_av_event(void)
     sb_escape(&body, state.p);
     sb_puts(&body, "</LastChange></e:property></e:propertyset>\r\n");
 
-    http_notify(&s_av, body.p);
+    if (!state.failed && !body.failed) http_notify(&s_av, body.p);
     sb_free(&body);
     sb_free(&state);
     free(uri);
@@ -469,15 +503,30 @@ static void send_rc_event(void)
 
 static void event_task(void *arg)
 {
+    uint32_t last_sec = UINT32_MAX;
+    TickType_t wait = pdMS_TO_TICKS(1000);
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
-        if (s_av_dirty) {
-            s_av_dirty = false;
-            send_av_event();
+        ulTaskNotifyTake(pdTRUE, wait);
+        bool full = s_av_dirty;
+        if (full) s_av_dirty = false;
+        xSemaphoreTake(s_sub_lock, portMAX_DELAY);
+        bool subscribed = sub_active(&s_av);
+        xSemaphoreGive(s_sub_lock);
+        uint32_t pos = ap_pos_ms();
+        if (subscribed && (full || (ap_state() == AP_PLAYING && pos / 1000 != last_sec))) {
+            send_av_event(full, pos);
+            last_sec = pos / 1000;
         }
         if (s_rc_dirty) {
             s_rc_dirty = false;
             send_rc_event();
+        }
+        /* 发送后按实际播放位置对齐下一整秒，避免网络耗时累积。 */
+        wait = pdMS_TO_TICKS(1000);
+        if (subscribed && ap_state() == AP_PLAYING) {
+            pos = ap_pos_ms();
+            uint32_t delay_ms = pos / 1000 == last_sec ? 1000 - pos % 1000 : 0;
+            wait = pdMS_TO_TICKS(delay_ms < 40 ? 40 : delay_ms);
         }
     }
 }
@@ -676,11 +725,16 @@ static char *rewrite_localhost(httpd_req_t *req, char *uri)
     return out;
 }
 
+static esp_err_t dlna_busy(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    return httpd_resp_sendstr(req, "audio output busy");
+}
+
 static bool dlna_guard(httpd_req_t *req)
 {
     if (arbiter_dlna_visible()) return true;
-    httpd_resp_set_status(req, "503 Service Unavailable");
-    httpd_resp_sendstr(req, "miplay active");
+    dlna_busy(req);
     return false;
 }
 
@@ -711,16 +765,25 @@ static esp_err_t h_avt_control(httpd_req_t *req)
         char *uri  = xml_value(body, is_next ? "NextURI" : "CurrentURI");
         char *meta = xml_value(body, is_next ? "NextURIMetaData" : "CurrentURIMetaData");
         if (uri && uri[0]) {
+            if (!arbiter_dlna_playing(true)) {
+                free(uri);
+                free(meta);
+                free(body);
+                return dlna_busy(req);
+            }
             uri = rewrite_localhost(req, uri);
             ap_set_uri(uri, meta ? meta : "");
             ap_play();
-            arbiter_dlna_playing(true);
-            ESP_LOGI(TAG, "URI = %s", uri);
+            ESP_LOGI(TAG, "DLNA URI length=%u", (unsigned)strlen(uri));
         }
         free(uri);
         free(meta);
         resp = soap_envelope(action, "AVTransport", "");
     } else if (!strcmp(action, "Play")) {
+        if (!arbiter_dlna_playing(true)) {
+            free(body);
+            return dlna_busy(req);
+        }
         ap_play();
         resp = soap_envelope("Play", "AVTransport", "");
     } else if (!strcmp(action, "Pause")) {
@@ -732,17 +795,26 @@ static esp_err_t h_avt_control(httpd_req_t *req)
     } else if (!strcmp(action, "Seek")) {
         char *unit = xml_value(body, "Unit");
         char *target = xml_value(body, "Target");
-        uint32_t sec = parse_time(target);
-        bool ok = false;
-        if (unit && (!strcmp(unit, "REL_TIME") || !strcmp(unit, "ABS_TIME"))) {
-            ok = ap_seek(sec);
-        } else if (unit && !strcmp(unit, "TRACK_NR")) {
-            ok = ap_seek(0);
-        }
-        ESP_LOGI(TAG, "Seek unit=%s target=%s -> %lus ok=%d",
-                 unit ? unit : "", target ? target : "", (unsigned long)sec, (int)ok);
+        uint32_t ms = 0;
+        bool time_unit = unit && (!strcmp(unit, "REL_TIME") || !strcmp(unit, "ABS_TIME"));
+        bool valid = time_unit ? parse_time_ms(target, &ms) :
+                     (unit && !strcmp(unit, "TRACK_NR") && target && !strcmp(target, "1"));
+        bool ok = valid && ap_seek_ms(ms);
+        ESP_LOGI(TAG, "Seek unit=%s target=%s -> %lums ok=%d",
+                 unit ? unit : "", target ? target : "", (unsigned long)ms, (int)ok);
         free(unit);
         free(target);
+        if (!ok) {
+            free(body);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "text/xml; charset=\"utf-8\"");
+            return httpd_resp_sendstr(req,
+                "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+                "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>"
+                "<detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">"
+                "<errorCode>711</errorCode><errorDescription>Illegal seek target</errorDescription>"
+                "</UPnPError></detail></s:Fault></s:Body></s:Envelope>");
+        }
         resp = soap_envelope("Seek", "AVTransport", "");
     } else if (!strcmp(action, "GetTransportInfo")) {
         sb_printf(&inner,
@@ -759,8 +831,8 @@ static esp_err_t h_avt_control(httpd_req_t *req)
         sb_escape(&inner, media_uri);
         format_time(ap_pos_ms(), tbuf, sizeof(tbuf));
         sb_printf(&inner,
-            "</TrackURI><RelTime>%s</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>"
-            "<RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>", tbuf);
+            "</TrackURI><RelTime>%s</RelTime><AbsTime>%s</AbsTime>"
+            "<RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>", tbuf, tbuf);
         resp = soap_envelope("GetPositionInfo", "AVTransport", inner.p);
     } else if (!strcmp(action, "GetMediaInfo")) {
         format_time(ap_dur_ms(), tbuf, sizeof(tbuf));
@@ -936,7 +1008,16 @@ static esp_err_t h_subscribe(httpd_req_t *req)
     }
 
     bool subscribed = false;
-    if (s && cb[0] && s_sub_lock) {
+    if (s && sid[0] && !cb[0] && s_sub_lock) {
+        xSemaphoreTake(s_sub_lock, portMAX_DELAY);
+        bool valid = sub_active(s) && !strcmp(s->sid, sid);
+        if (valid) s->renewed = xTaskGetTickCount();
+        xSemaphoreGive(s_sub_lock);
+        if (!valid) {
+            httpd_resp_set_status(req, "412 Precondition Failed");
+            return httpd_resp_send(req, NULL, 0);
+        }
+    } else if (s && cb[0] && s_sub_lock) {
         xSemaphoreTake(s_sub_lock, portMAX_DELAY);
         subscribe_parse(s, cb, sid);
         subscribed = s->active;
@@ -1123,10 +1204,10 @@ static esp_err_t h_play(httpd_req_t *req)
         return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
     }
 
+    if (!arbiter_dlna_playing(true)) return dlna_busy(req);
     ESP_LOGI(TAG, "portal play: %s", url);
     ap_set_uri(url, "");
     ap_play();
-    arbiter_dlna_playing(true);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     snprintf(msg, sizeof(msg), "playing: %s", url);
     return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);

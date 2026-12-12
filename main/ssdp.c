@@ -1,4 +1,5 @@
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
@@ -17,9 +18,28 @@ static const char *TAG = "ssdp";
 #define SSDP_ADDR "239.255.255.250"
 #define SSDP_PORT 1900
 
-static const char *ST_ROOT = "upnp:rootdevice";
-static const char *ST_UUID = "uuid:" DEVICE_UUID;
-static const char *ST_DMR  = "urn:schemas-upnp-org:device:MediaRenderer:1";
+#define ST_UUID "uuid:" DEVICE_UUID
+static const char *const targets[] = {
+    "upnp:rootdevice", ST_UUID,
+    "urn:schemas-upnp-org:device:MediaRenderer:1",
+    "urn:schemas-upnp-org:service:AVTransport:1",
+    "urn:schemas-upnp-org:service:RenderingControl:1",
+    "urn:schemas-upnp-org:service:ConnectionManager:1",
+};
+
+static char *search_target(char *request)
+{
+    if (strncasecmp(request, "M-SEARCH ", 9)) return NULL;
+    char *save = NULL;
+    for (char *line = strtok_r(request, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        if (strncasecmp(line, "ST:", 3)) continue;
+        char *st = line + 3;
+        st += strspn(st, " \t");
+        st[strcspn(st, " \t")] = '\0';
+        return *st ? st : NULL;
+    }
+    return NULL;
+}
 
 static int send_to(int sock, const struct sockaddr_in *dst, const char *msg, size_t len)
 {
@@ -56,6 +76,20 @@ static void notify_one(int sock, const struct sockaddr_in *dst, const char *nt, 
         "USN: %s\r\n\r\n",
         SSDP_PORT, wifi_ip(), HTTP_PORT, DEVICE_MODEL, nt, usn);
     if (n > 0 && (size_t)n < sizeof(buf)) send_to(sock, dst, buf, (size_t)n);
+}
+
+static void send_targets(int sock, const struct sockaddr_in *dst, const char *search)
+{
+    bool all = !search || !strcasecmp(search, "ssdp:all");
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+        const char *st = targets[i];
+        if (!all && strcasecmp(search, st)) continue;
+        char usn[128];
+        snprintf(usn, sizeof(usn), ST_UUID "%s%s", !strcmp(st, ST_UUID) ? "" : "::",
+                 !strcmp(st, ST_UUID) ? "" : st);
+        if (search) reply_one(sock, dst, st, usn);
+        else notify_one(sock, dst, st, usn);
+    }
 }
 
 static void ssdp_task(void *arg)
@@ -98,19 +132,17 @@ static void ssdp_task(void *arg)
 
     char rx[1024];
     TickType_t last_notify = 0;
-    char usn[128];
+    unsigned rounds = 0;
 
     for (;;) {
         TickType_t now = xTaskGetTickCount();
-        /* max-age=1800；以 15 分钟周期刷新，避免每 15 秒重复组播。 */
-        if (last_notify == 0 || (now - last_notify) > pdMS_TO_TICKS(900000)) {
+        /* Reannounce after USB or MiPlay releases the renderer. */
+        if (!arbiter_dlna_visible()) {
+            rounds = 0;
+        } else if (!rounds || now - last_notify >= pdMS_TO_TICKS(rounds < 3 ? 2000 : 30000)) {
+            if (rounds < 3) ++rounds;
             last_notify = now;
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID "::%s", ST_ROOT);
-            notify_one(sock, &mcast, ST_ROOT, usn);
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID);
-            notify_one(sock, &mcast, ST_UUID, usn);
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID "::%s", ST_DMR);
-            notify_one(sock, &mcast, ST_DMR, usn);
+            send_targets(sock, &mcast, NULL);
         }
 
         struct sockaddr_in from;
@@ -123,24 +155,10 @@ static void ssdp_task(void *arg)
         if (!arbiter_dlna_visible()) {
             continue;          /* 妙播/USB 接管中：不作为 DLNA 设备出现 */
         }
-        if (!strstr(rx, "M-SEARCH")) {
-            continue;
-        }
-        ESP_LOGI(TAG, "M-SEARCH from %s", inet_ntoa(from.sin_addr));
-
-        bool want_all = strstr(rx, "ssdp:all") != NULL;
-        if (want_all || strstr(rx, ST_ROOT)) {
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID "::%s", ST_ROOT);
-            reply_one(sock, &from, ST_ROOT, usn);
-        }
-        if (want_all || strstr(rx, DEVICE_UUID)) {
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID);
-            reply_one(sock, &from, ST_UUID, usn);
-        }
-        if (want_all || strstr(rx, "MediaRenderer")) {
-            snprintf(usn, sizeof(usn), "uuid:" DEVICE_UUID "::%s", ST_DMR);
-            reply_one(sock, &from, ST_DMR, usn);
-        }
+        const char *st = search_target(rx);
+        if (!st) continue;
+        ESP_LOGI(TAG, "M-SEARCH from %s ST=%.96s", inet_ntoa(from.sin_addr), st);
+        send_targets(sock, &from, st);
     }
 }
 

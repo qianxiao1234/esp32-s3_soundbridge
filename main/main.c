@@ -66,7 +66,7 @@ static void button_task(void *arg)
             int delta = (held_ms >= LONG_PRESS_MS) ? +10 : -10;
             if (delta > 0) ESP_LOGI(TAG, "长按 %ums -> VOL+", (unsigned)held_ms);
 
-            if (miplay_session_active() && miplay_volume_button(delta)) {
+            if (arbiter_miplay_playing() && miplay_volume_button(delta)) {
                 ESP_LOGI(TAG, "音量键 %+d 由妙播接管", delta);
             } else if (!usb_audio_volume_button(delta)) {
                 ap_set_volume(ap_volume() + delta);
@@ -91,6 +91,7 @@ void app_main(void)
 
     ESP_LOGI(TAG, "启动 %s", DEVICE_NAME);
 
+    arbiter_init();
     ap_init(on_audio_change);
 
     wifi_start();
